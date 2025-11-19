@@ -109,6 +109,15 @@ class InMemoryService {
     return true;
   }
 
+  static void upsertUser(User u) {
+    final index = _users.indexWhere((x) => x.username == u.username);
+    if (index >= 0) {
+      _users[index] = u;
+    } else {
+      _users.add(u);
+    }
+  }
+
   static User? getByUsername(String username) {
     try {
       return _users.firstWhere((u) => u.username == username);
@@ -189,6 +198,121 @@ class SupabaseProfileServiceException implements Exception {
 class UsernameAlreadyExistsException implements Exception {
   final String message;
   UsernameAlreadyExistsException([this.message = 'Username sudah terdaftar']);
+
+  @override
+  String toString() => message;
+}
+
+class SupabaseEntriesService {
+  const SupabaseEntriesService();
+
+  SupabaseClient get _client => Supabase.instance.client;
+
+  Future<void> insertEntry({
+    required String userId,
+    required String username,
+    required String mood,
+    required int stressLevel,
+    required String note,
+    required DateTime timestamp,
+  }) async {
+    try {
+      await _client.from('entries').insert({
+        'user_id': userId,
+        'username': username,
+        'mood': mood,
+        'stress_level': stressLevel,
+        'note': note,
+        'timestamp': timestamp.toIso8601String(),
+      });
+    } on AuthException catch (e) {
+      throw SupabaseEntryException(e.message);
+    } on PostgrestException catch (e) {
+      throw SupabaseEntryException(e.message);
+    } catch (e) {
+      throw SupabaseEntryException(e.toString());
+    }
+  }
+}
+
+class SupabaseEntryException implements Exception {
+  final String message;
+  const SupabaseEntryException(this.message);
+
+  @override
+  String toString() => message;
+}
+
+class SupabaseAuthService {
+  const SupabaseAuthService();
+
+  SupabaseClient get _client => Supabase.instance.client;
+
+  Future<User> signIn({required String identifier, required String password}) async {
+    try {
+      String? email = identifier.contains('@') ? identifier : null;
+
+      if (email == null) {
+        final profileByUsername = await _client
+            .from('profiles')
+            .select('email')
+            .eq('username', identifier)
+            .maybeSingle();
+        final foundEmail = profileByUsername?['email'] as String?;
+        if (foundEmail == null || foundEmail.isEmpty) {
+          throw const SupabaseAuthException('Username tidak ditemukan di Supabase.');
+        }
+        email = foundEmail;
+      }
+
+      final response = await _client.auth.signInWithPassword(email: email!, password: password);
+      final authUser = response.user;
+      if (authUser == null) {
+        throw const SupabaseAuthException('Login gagal, user Supabase tidak ditemukan.');
+      }
+
+      final profile = await _client
+          .from('profiles')
+          .select('username, name, age, major, email')
+          .eq('user_id', authUser.id)
+          .maybeSingle();
+
+      if (profile == null) {
+        throw const SupabaseAuthException('Profil Supabase tidak ditemukan.');
+      }
+
+      return User(
+        supabaseUserId: authUser.id,
+        username: (profile['username'] as String?) ?? identifier,
+        name: (profile['name'] as String?) ?? '',
+        age: _parseSmallInt(profile['age']),
+        major: (profile['major'] as String?) ?? '',
+        email: (profile['email'] as String?) ?? email,
+        password: password,
+      );
+    } on SupabaseAuthException {
+      rethrow;
+    } on AuthException catch (e) {
+      throw SupabaseAuthException(e.message);
+    } on PostgrestException catch (e) {
+      throw SupabaseAuthException(e.message);
+    } catch (e) {
+      throw SupabaseAuthException(e.toString());
+    }
+  }
+
+  int _parseSmallInt(dynamic value) {
+    if (value == null) return 0;
+    if (value is int) return value;
+    if (value is num) return value.toInt();
+    if (value is String) return int.tryParse(value) ?? 0;
+    return 0;
+  }
+}
+
+class SupabaseAuthException implements Exception {
+  final String message;
+  const SupabaseAuthException(this.message);
 
   @override
   String toString() => message;
@@ -287,6 +411,8 @@ class LoginPage extends StatefulWidget {
 class _LoginPageState extends State<LoginPage> with SingleTickerProviderStateMixin {
   final _usernameCtrl = TextEditingController();
   final _passwordCtrl = TextEditingController();
+  final SupabaseAuthService _authService = const SupabaseAuthService();
+  bool _isLoggingIn = false;
 
   late AnimationController _bgController;
   late Animation<Alignment> _beginAnim;
@@ -308,15 +434,48 @@ class _LoginPageState extends State<LoginPage> with SingleTickerProviderStateMix
     super.dispose();
   }
 
-  void _onLogin() {
-    final u = _usernameCtrl.text.trim();
-    final p = _passwordCtrl.text;
-    final user = InMemoryService.login(u, p);
-    if (user == null) {
-      showDialog(context: context, builder: (c) => AlertDialog(title: const Text('Login gagal'), content: const Text('Username/Password salah atau belum terdaftar.'), actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('Tutup'))]));
+  Future<void> _onLogin() async {
+    final identifier = _usernameCtrl.text.trim();
+    final password = _passwordCtrl.text;
+
+    if (identifier.isEmpty || password.isEmpty) {
+      _showLoginError('Masukkan email/username dan password.');
       return;
     }
+    if (_isLoggingIn) return;
 
+    setState(() => _isLoggingIn = true);
+
+    try {
+      final supabaseUser = await _authService.signIn(identifier: identifier, password: password);
+      InMemoryService.upsertUser(supabaseUser);
+      if (!mounted) return;
+      _navigateToHome(supabaseUser);
+      return;
+    } on SupabaseAuthException catch (e) {
+      final localUser = InMemoryService.login(identifier, password);
+      if (localUser != null) {
+        if (!mounted) return;
+        _navigateToHome(localUser);
+        return;
+      }
+      _showLoginError(e.message);
+    } catch (e) {
+      final localUser = InMemoryService.login(identifier, password);
+      if (localUser != null) {
+        if (!mounted) return;
+        _navigateToHome(localUser);
+        return;
+      }
+      _showLoginError('Login gagal: $e');
+    } finally {
+      if (mounted) {
+        setState(() => _isLoggingIn = false);
+      }
+    }
+  }
+
+  void _navigateToHome(User user) {
     final route = PageRouteBuilder(
       pageBuilder: (_, anim, __) => user.username == 'Rofika' ? DosenHomePage(username: user.username) : UserHomePage(user: user),
       transitionsBuilder: (_, anim, __, child) => FadeTransition(opacity: anim, child: child),
@@ -324,6 +483,18 @@ class _LoginPageState extends State<LoginPage> with SingleTickerProviderStateMix
     );
 
     Navigator.pushReplacement(context, route);
+  }
+
+  void _showLoginError(String message) {
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Login gagal'),
+        content: Text(message),
+        actions: [TextButton(onPressed: () => Navigator.pop(c), child: const Text('Tutup'))],
+      ),
+    );
   }
 
   @override
@@ -392,21 +563,30 @@ class _LoginPageState extends State<LoginPage> with SingleTickerProviderStateMix
       child: Padding(
         padding: const EdgeInsets.all(18.0),
         child: Column(children: [
-          TextField(controller: _usernameCtrl, decoration: const InputDecoration(prefixIcon: Icon(Icons.person), labelText: 'Username')),
+          TextField(controller: _usernameCtrl, decoration: const InputDecoration(prefixIcon: Icon(Icons.person), labelText: 'Email atau Username')),
           const SizedBox(height: 12),
           TextField(controller: _passwordCtrl, decoration: const InputDecoration(prefixIcon: Icon(Icons.lock), labelText: 'Password'), obscureText: true),
           const SizedBox(height: 18),
           Row(children: [
             Expanded(
               child: ElevatedButton(
-                onPressed: _onLogin,
+                onPressed: _isLoggingIn ? null : _onLogin,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: Colors.indigo,
                   foregroundColor: Colors.white,
                   padding: const EdgeInsets.symmetric(vertical: 14),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                 ),
-                child: const Text('Login', style: TextStyle(fontWeight: FontWeight.bold)),
+                child: _isLoggingIn
+                    ? const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2.2,
+                          valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                        ),
+                      )
+                    : const Text('Login', style: TextStyle(fontWeight: FontWeight.bold)),
               ),
             ),
             const SizedBox(width: 12),
@@ -840,6 +1020,8 @@ class _UserHomePageState extends State<UserHomePage> with TickerProviderStateMix
   int stressValue = 5;
   final _journalCtrl = TextEditingController();
   DateTime selectedDate = DateTime.now();
+  final SupabaseEntriesService _entriesService = const SupabaseEntriesService();
+  bool _isSavingEntry = false;
 
   late AnimationController _mistController;
   late AnimationController _entranceController;
@@ -880,18 +1062,66 @@ class _UserHomePageState extends State<UserHomePage> with TickerProviderStateMix
     if (p != null) setState(() => selectedDate = p);
   }
 
-  void _saveEntry() {
+  Future<void> _saveEntry() async {
+    if (_isSavingEntry) return;
     final mood = selectedMoodIndex >= 0 ? moods[selectedMoodIndex]['name'] as String : 'Unspecified';
     final entry = JournalEntry(
       username: widget.user.username,
       mood: mood,
       stressLevel: stressValue,
       note: _journalCtrl.text.trim(),
-      timestamp: DateTime(selectedDate.year, selectedDate.month, selectedDate.day, DateTime.now().hour, DateTime.now().minute),
+      timestamp: DateTime(
+        selectedDate.year,
+        selectedDate.month,
+        selectedDate.day,
+        DateTime.now().hour,
+        DateTime.now().minute,
+      ),
     );
-    InMemoryService.saveEntry(entry);
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Entri tersimpan ke kalender')));
-    setState(() {});
+
+    final supabaseUserId = widget.user.supabaseUserId;
+    if (supabaseUserId == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Akun belum terhubung ke Supabase, entri hanya tersimpan lokal.'),
+        ),
+      );
+      InMemoryService.saveEntry(entry);
+      setState(() {});
+      return;
+    }
+
+    setState(() => _isSavingEntry = true);
+    try {
+      await _entriesService.insertEntry(
+        userId: supabaseUserId,
+        username: widget.user.username,
+        mood: entry.mood,
+        stressLevel: entry.stressLevel,
+        note: entry.note,
+        timestamp: entry.timestamp,
+      );
+      InMemoryService.saveEntry(entry);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Entri tersimpan ke Supabase & kalender')),
+      );
+      setState(() {});
+    } on SupabaseEntryException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Gagal menyimpan ke Supabase: ${e.message}')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Terjadi kesalahan: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isSavingEntry = false);
+      }
+    }
   }
 
   Future<void> _openMoodGallery({int initialIndex = 0}) async {
@@ -1094,9 +1324,18 @@ class _UserHomePageState extends State<UserHomePage> with TickerProviderStateMix
                             Row(children: [
                               Expanded(
                                 child: ElevatedButton.icon(
-                                  onPressed: _saveEntry,
+                                  onPressed: _isSavingEntry ? null : _saveEntry,
                                   icon: const Icon(Icons.save),
-                                  label: const Text('Simpan ke Kalender'),
+                                  label: _isSavingEntry
+                                      ? const SizedBox(
+                                          width: 20,
+                                          height: 20,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                                          ),
+                                        )
+                                      : const Text('Simpan ke Kalender'),
                                   style: ElevatedButton.styleFrom(
                                     backgroundColor: Colors.teal,
                                     foregroundColor: Colors.white,
@@ -1114,7 +1353,8 @@ class _UserHomePageState extends State<UserHomePage> with TickerProviderStateMix
                                       MaterialPageRoute(
                                         builder: (_) => DailyJournalPage(
                                           initialText: _journalCtrl.text,
-                                          username: widget.user.username
+                                          username: widget.user.username,
+                                          user: widget.user,
                                         )
                                       )
                                     );
@@ -1523,6 +1763,7 @@ class DailyJournalPage extends StatefulWidget {
   final String? username;
   final int initialStress;
   final int? initialMoodIndex;
+  final User? user;
 
   const DailyJournalPage({
     super.key,
@@ -1530,6 +1771,7 @@ class DailyJournalPage extends StatefulWidget {
     this.username,
     this.initialStress = 5,
     this.initialMoodIndex,
+    this.user,
   });
 
   @override
@@ -1541,6 +1783,7 @@ class _DailyJournalPageState extends State<DailyJournalPage> with TickerProvider
   late AnimationController _bgController;
   late AnimationController _floatController;
   late AnimationController _saveAnimController;
+  final SupabaseEntriesService _entriesService = const SupabaseEntriesService();
 
   int _stress = 5;
   int? _selectedMood;
@@ -1560,6 +1803,9 @@ class _DailyJournalPageState extends State<DailyJournalPage> with TickerProvider
     {'name': 'Grateful', 'icon': Icons.favorite, 'color': Colors.redAccent},
   ];
 
+  String? get _username => widget.user?.username ?? widget.username;
+  String? get _supabaseUserId => widget.user?.supabaseUserId;
+
   @override
   void initState() {
     super.initState();
@@ -1571,7 +1817,7 @@ class _DailyJournalPageState extends State<DailyJournalPage> with TickerProvider
     _floatController = AnimationController(vsync: this, duration: const Duration(seconds: 4))..repeat(reverse: true);
     _saveAnimController = AnimationController(vsync: this, duration: const Duration(milliseconds: 800));
 
-    if (widget.username != null) {
+    if (_username != null) {
       _autoSaveTimer = Timer.periodic(const Duration(seconds: 20), (timer) {
         if (!mounted) return;
         _autoSaveDraft();
@@ -1590,13 +1836,14 @@ class _DailyJournalPageState extends State<DailyJournalPage> with TickerProvider
   }
 
   Future<void> _autoSaveDraft() async {
-    if (widget.username == null) return;
+    final username = _username;
+    if (username == null) return;
     final text = _ctrl.text.trim();
     if (text.isEmpty) return;
     try {
       InMemoryService.saveEntry(
         JournalEntry(
-          username: widget.username!,
+          username: username,
           mood: _selectedMood != null ? _moods[_selectedMood!]['name'] as String : 'Draft',
           stressLevel: _stress,
           note: text + ' (draft)',
@@ -1607,36 +1854,68 @@ class _DailyJournalPageState extends State<DailyJournalPage> with TickerProvider
   }
 
   Future<void> _onSave() async {
+    if (_saving) return;
     setState(() => _saving = true);
     _saveAnimController.forward(from: 0);
     final text = _ctrl.text.trim();
+    final username = _username;
+    final entry = JournalEntry(
+      username: username ?? 'Guest',
+      mood: _selectedMood != null ? _moods[_selectedMood!]['name'] as String : 'Journal',
+      stressLevel: _stress,
+      note: text,
+      timestamp: DateTime.now(),
+    );
 
-    try {
-      if (widget.username != null) {
-        InMemoryService.saveEntry(
-          JournalEntry(
-            username: widget.username!,
-            mood: _selectedMood != null ? _moods[_selectedMood!]['name'] as String : 'Journal',
-            stressLevel: _stress,
-            note: text,
-            timestamp: DateTime.now(),
-          ),
+    final supabaseUserId = _supabaseUserId;
+    if (supabaseUserId == null) {
+      if (username != null) {
+        InMemoryService.saveEntry(entry);
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Akun belum terhubung ke Supabase, entri hanya tersimpan lokal.')),
         );
       }
-    } catch (_) {}
+    } else {
+      try {
+        await _entriesService.insertEntry(
+          userId: supabaseUserId,
+          username: entry.username,
+          mood: entry.mood,
+          stressLevel: entry.stressLevel,
+          note: entry.note,
+          timestamp: entry.timestamp,
+        );
+        if (username != null) {
+          InMemoryService.saveEntry(entry);
+        }
+      } on SupabaseEntryException catch (e) {
+        if (!mounted) return;
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Gagal menyimpan ke Supabase: ${e.message}')),
+        );
+        return;
+      } catch (e) {
+        if (!mounted) return;
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Terjadi kesalahan: $e')),
+        );
+        return;
+      }
+    }
 
     await Future.delayed(const Duration(milliseconds: 600));
     if (!mounted) return;
     setState(() => _saving = false);
-
-    if (mounted) {
-      Navigator.pop(context, {
-        'text': text,
-        'moodIndex': _selectedMood,
-        'stress': _stress,
-        'saved': true,
-      });
-    }
+    Navigator.pop(context, {
+      'text': text,
+      'moodIndex': _selectedMood,
+      'stress': _stress,
+      'saved': true,
+    });
   }
 
   void _insertEmoji() {
